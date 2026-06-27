@@ -1,0 +1,13 @@
+# PyInstaller
+build/
+dist/
+*.pyc
+__pycache__/
+*.egg-info/
+
+# Logs
+*.log
+
+# OS
+Thumbs.db
+.DS_Store

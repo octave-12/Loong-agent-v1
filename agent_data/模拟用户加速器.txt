@@ -1,0 +1,89 @@
+Hermes，请为龙神系统实现一个“模拟用户加速器”模块。该模块通过调用 LLM 批量生成模拟用户、多样化的提问、行为数据和反馈信号，以加速知识晶体的学习和核的行为适应能力。
+
+## 背景
+- 当前知识晶体生长主要依赖后台递归分解和少量真实用户提问，速度有限。
+- 我们需要在真实用户不足时，通过 LLM 模拟大量用户，7×24小时持续向系统提问并提供反馈，从而快速扩大知识覆盖、训练核适应不同行为模式、优化翻译器的表达风格。
+- 所有模拟数据均需标记为“模拟”，并与真实用户数据隔离存储，避免污染真实分析。
+
+## 需要生成的文件
+1. `/home/octave/symbiotic-agent/simulated_user.py` — 模拟用户加速器主模块
+2. 对现有模块的必要补丁（仅说明，不修改）：确保知识晶体查询和核状态共享可被此模块调用
+3. 配置示例（可写在模块顶部或单独的配置段）
+
+## 模块架构与要求
+
+### 1. 配置部分
+在 `simulated_user.py` 顶部定义可调参数：
+- `DOMAINS`: 领域列表，默认 `["数学", "物理", "计算机科学", "哲学", "经济学", "生物学", "历史", "文学", "化学", "医学", "工程学"]`
+- `DIFFICULTIES`: 难度分布，默认 `["新手", "中等", "专家"]`，比例为 `[0.3, 0.5, 0.2]`
+- `STYLES`: 提问风格，默认 `["直接提问", "追问细节", "质疑前提", "跨领域关联"]`
+- `BEHAVIOR_TYPES`: 行为类型，默认 `["专注型", "发散型", "疲劳型", "活跃型"]`
+- `MAX_CONCURRENT`: 模拟用户并发数，默认 `5`（可调整，需控制 API 调用频率）
+- `QUESTIONS_PER_HOUR`: 每小时总问题数上限，默认 `200`
+- `FEEDBACK_RATIO`: 提供反馈的比例，默认 `0.8`（80%的问答会收到反馈）
+- `SIMULATION_LOG`: 日志路径，默认 `D:\soso\projects\Loong-agent\dist\reports\simulation.log`
+
+### 2. 模拟用户生成器 (SimulatedUser)
+类 `SimulatedUser`，代表一个虚拟用户，具有以下属性：
+- `user_id`: 唯一标识，格式 `sim_xxxx`
+- `domain_interests`: 随机分配的感兴趣的领域（1-3个）
+- `expertise_level`: 新手/中等/专家，影响提问难度和反馈标准
+- `behavior_profile`: 行为类型，影响模拟的行为数据（见后）
+- `question_history`: 该用户历史提问记录（用于生成追问）
+
+方法：
+- `generate_question()`: 根据用户兴趣、专业水平和提问风格，调用 LLM 生成一个自然的问题。要求 LLM 的提示词中包含：“你是一个{expertise_level}水平的用户，对{domain}感兴趣。请用{style}的方式提出一个具体问题。问题应基于真实存在的知识，不要过于宽泛。”
+- `simulate_behavior()`: 根据 `behavior_profile` 生成一个模拟的核输入向量（16维，数值需合理）。例如专注型：键盘频率高(60-100)，窗口切换少(1-3)；发散型：键盘频率低(20-40)，窗口切换多(5-10)。返回一个字典，键与 `nucleus.get_status()` 返回的字段兼容，如 `{"key_freq": 75.2, "mouse_dist": 150.0, ...}`。
+- `evaluate_answer(question, answer)`: 调用 LLM 评判回答质量。提示词要求：“你是一个{expertise_level}水平的用户，刚刚问了{question}。请评估以下回答的质量。从准确性、相关性、完整性和语言风格评分(1-5)，并返回 JSON：`{accuracy, relevance, completeness, style, overall}`。如果整体低于3分，请包含一个追问或纠正（字段 `follow_up`）。”
+
+### 3. 模拟引擎 (SimulationEngine)
+类 `SimulationEngine`，管理整个模拟流程。
+
+- 初始化时接受 `crystal_query_answer` 函数和 `shared_status` 访问接口（或核状态获取函数）。
+- 维护一个用户池（最多 `MAX_CONCURRENT` 个活跃模拟用户）。
+- 主循环 `run()`:
+  1. 每小时按 `QUESTIONS_PER_HOUR` 速率生成问题。为并发控制，使用 `asyncio.Semaphore(MAX_CONCURRENT)`。
+  2. 为每个问题执行以下流程：
+     a. 从用户池中选择或创建一个 `SimulatedUser`。
+     b. 调用 `user.generate_question()` 生成问题。
+     c. 调用 `user.simulate_behavior()` 生成模拟行为向量。
+     d. 构造核上下文（与 `/deep_ask` 使用的格式相同，即 `nucleus_context`），但标记 `source: "simulation"`。
+     e. 调用 `crystal_query.answer(question, nucleus_context=nucleus_context)` 获取回答。
+     f. 如果 `random.random() < FEEDBACK_RATIO`，则调用 `user.evaluate_answer(question, answer)` 获取反馈。
+     g. 如果有正向反馈（整体>3），调用知识晶体的置信度更新接口（如果存在）提升相关节点/边的置信度；如果有负向反馈或追问，则将追问作为新问题加入队列（并标记为追问），同时降低相关置信度。
+     h. 记录日志到 `SIMULATION_LOG`，包含时间、用户ID、问题、回答、评分。
+  3. 每处理100个问题，输出进度报告（节点总数、平均评分、常见弱领域等）。
+- 方法 `stop()` 优雅关闭。
+
+### 4. 与真实数据的隔离
+- 所有模拟用户的操作、行为数据、反馈必须与真实用户数据分开存储。建议在晶体内部通过 `source` 字段区分（当前存储时已有 `source` 参数，设置 `source="simulation"`）。如果数据库表无此字段，请在 `dragonball_store` 的节点/边表中增加 `source` 字段（可为空或默认 `"user"`）。
+- 生成的模拟行为数据**不**写入 `behavior.db`（以免污染真实行为分析），仅作为实时输入传递给核。
+- 核的状态因模拟输入而临时改变，但不应永久影响核的长期演化模型（除非设计上允许）。可考虑在模拟结束后重置核状态到模拟前的快照，或标记模拟期间的演化数据为“实验性”。
+
+### 5. 后台运行与监控
+- 模块应支持作为独立脚本运行：`python simulated_user.py`，并可通过信号（SIGINT）安全停止。
+- 提供命令行参数：`--max-questions 10000`（总问题数限制）、`--dry-run`（只测试，不实际调用晶体）。
+- 实时输出统计信息到控制台，每10分钟打印一次。
+
+### 6. 防风险设计
+- **多LLM交叉评判**：在 `evaluate_answer` 中，可调用不同的 LLM（如本地 deepseek-r1:7b 和线上 MiMo 各评一次），取平均分以减少单一模型偏见。如果只有单一模型，则标记“单模型评估，可能存在偏差”。
+- **定期人工抽检**：模拟日志应清晰可读，方便你随时抽查模拟问题和反馈是否合理。
+- **真实用户校准**：预留接口 `calibrate_with_real_data(real_questions, real_feedback)`，未来可导入真实用户数据来调整模拟器参数。
+- **知识污染防护**：如果模拟反馈被证实错误（通过人工标记），应提供 `rollback_simulation_batch(batch_id)` 方法，撤销该批次对知识晶体的所有改动。
+
+## 依赖与接口
+- 需导入 `crystal_query` (路径 `/home/octave/symbiotic-agent/crystal/crystal_query.py`)，确保 `answer` 函数支持 `nucleus_context` 参数。
+- 核上下文模拟需要与 `nucleus.get_status()` 返回字段兼容。请先检查核状态字典的键名，并据此设计 `simulate_behavior()` 返回的字典。
+- 如果 `crystal_query` 或 `dragonball_store` 尚未实现置信度更新和 `source` 标记，请在代码中提供最小实现示例（用注释标注），或直接在本次生成中包含所需的数据库补丁 SQL。
+
+## 输出
+请给出 `/home/octave/symbiotic-agent/simulated_user.py` 的完整代码，包含：
+- 配置常量
+- `SimulatedUser` 类
+- `SimulationEngine` 类（带 `run` 和 `stop` 方法）
+- 主函数入口
+- 所有注释用中文
+
+以及一个简短的 README 说明（可嵌入在文件头部），介绍启动命令和参数。
+
+请确保代码可在 WSL2 环境中直接运行，并处理好异常和速率限制。

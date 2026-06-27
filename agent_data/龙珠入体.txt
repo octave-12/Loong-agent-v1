@@ -1,0 +1,148 @@
+Hermes，请按以下方案改造龙神系统，打通“核 (nucleus)”与“晶体 (crystal)”的协作。
+
+## 核心设计原则
+核与晶体之间不使用人类语言交流。核直接传递高维向量和数值指标给晶体，晶体内部用数值做决策，只在最后生成回答时才转换成人类语言。这避免了信息损耗和额外的LLM调用。
+
+## 背景环境
+- 所有服务在 WSL2 中运行
+- 龙神服务端：/home/octave/symbiotic-agent/server.py
+- GNG核：/home/octave/symbiotic-agent/nucleus.py，状态通过主进程的 shared_status 字典共享（multiprocessing.Manager().dict()）
+- 知识晶体：/home/octave/symbiotic-agent/crystal/crystal_query.py，提供 answer() 函数
+- 传感器模块：尚未集成，获取当前窗口可调用 PowerShell 命令
+- 数据目录：/home/octave/agent_data/
+- 龙珠数据：/home/octave/agent_data/crystal/
+
+## 需要修改的文件
+
+### 1. crystal_query.py — 让晶体用数值决策
+文件路径：/home/octave/symbiotic-agent/crystal/crystal_query.py
+
+在现有 answer(question: str) 函数基础上增加可选参数 nucleus_context: dict = None。
+
+当 nucleus_context 不为空时，晶体内部直接用数值做决策，不解析任何人类语言标签。
+
+需要修改或新增的代码逻辑：
+```python
+def answer(question: str, nucleus_context: dict = None) -> str:
+    # 1. 向量检索（使用 faiss 索引，调用 sentence-transformers 编码）
+    query_vec = encode(question)
+    similar = index.search(query_vec, top_k=5)
+    subgraph = get_subgraph(similar, depth=2)
+    
+    # 2. 构建系统提示
+    system_prompt = "你是一个基于知识图谱的智能助手。请根据以下知识图谱片段回答用户问题。如果片段中没有相关信息，请诚实地说“这个知识我还没学到”。不要编造答案。"
+    
+    # 3. 用数值直接决策（非人类语言交流）
+    if nucleus_context:
+        focus_score = nucleus_context.get("focus_score", 0.5)
+        anomaly_score = nucleus_context.get("anomaly_score", 0.0)
+        state_duration = nucleus_context.get("state_duration", 0)
+        
+        # 数值驱动回答详细程度
+        if focus_score > 0.7:
+            verbosity = "详细展开，可提供延伸知识点"
+        elif focus_score > 0.4:
+            verbosity = "适中回答，抓住核心要点"
+        else:
+            verbosity = "极度简洁，一句话说清核心概念"
+        
+        system_prompt += f"\n回答要求：{verbosity}"
+        
+        # 数值驱动主动关怀
+        if anomaly_score > 0.5 and state_duration > 300:
+            system_prompt += "\n用户状态已持续异常超过5分钟，回答后可主动询问是否需要帮助或休息。"
+    
+    system_prompt += f"\n\n知识图谱数据：\n{subgraph_to_text(subgraph)}"
+    
+    # 4. 调用 LLM 生成回答（优先使用本地 Ollama deepseek-r1:7b）
+    response = call_llm(system_prompt, question)
+    return response
+	
+	注意：
+	encode、index、get_subgraph、subgraph_to_text、call_llm 等函数名请根据现有 crystal_query.py 的实际函数名调整
+	如果 call_llm 直接使用了 Ollama API，保持原样；如需支持线上/本地切换，可复用 server.py 中的切换逻辑
+	
+### 2. server.py — 核传递向量给晶体
+文件路径：/home/octave/symbiotic-agent/server.py
+
+在消息分发逻辑中（if cmd == ... 系列）添加 /deep_ask 命令。关键是：核不传递人类语言标签，只传递原始数值指标。
+
+需要添加的代码逻辑：
+if cmd == "/deep_ask":
+    question = " ".join(args)
+    
+    # 获取核的原始数值状态
+    try:
+        raw_status = shared_status.get("latest", {})
+        nucleus_context = {
+            "focus_score": min(raw_status.get("key_freq", 0) / 60, 1.0),
+            "anomaly_score": raw_status.get("distance_to_centroid", 0.0),
+            "state_duration": raw_status.get("time_in_current_state", 0),
+            "winner_vector": raw_status.get("winner_centroid", []),
+        }
+    except:
+        nucleus_context = {}
+    
+    # 调用晶体查询，传入数值上下文
+    import sys
+    sys.path.insert(0, "/home/octave/symbiotic-agent/crystal")
+    from crystal_query import answer as crystal_answer
+    
+    response = crystal_answer(question, nucleus_context=nucleus_context)
+    
+    await ws.send(json.dumps({"type": "response", "data": response}))
+    return
+	
+	注意：
+		shared_status 的键名和核返回的字段名需根据实际 nucleus.py 的 get_status() 返回结构调整
+		如果 shared_status 在 server.py 中无法访问，请在 main.py 启动 server 进程时将 shared_status 作为参数传入或设置全局变量
+		保留原有的 /ask 命令不变
+		datetime 如未导入需在文件头部导入
+		
+### 3. 确认核状态可被 server.py 访问
+如果当前 server.py 无法直接访问 shared_status，请以最简单的方式实现：
+在 main.py 启动 server 进程前，将 shared_status 赋值给一个 server 模块可访问的全局变量
+或者通过 multiprocessing.Queue 定期将核状态推送到 server 进程
+
+改造后的完整流程
+用户通过客户端发送：/deep_ask 什么是栈？
+    ↓
+server.py 收到消息，解析命令
+    ↓
+server.py 从 shared_status 获取核的原始数值状态
+    ├── focus_score: 0.82（键盘频率高 → 专注度高）
+    ├── anomaly_score: 0.12（与历史模式偏离小 → 正常）
+    └── state_duration: 240（已在当前状态持续240秒）
+    ↓
+server.py 调用 crystal_query.answer(question, nucleus_context)
+    ├── 在知识图谱中检索“栈”相关节点
+    ├── 数值决策：focus_score 0.82 > 0.7 → verbosity = "详细展开"
+    ├── 数值决策：anomaly_score 0.12 < 0.5 → 不触发主动关怀
+    └── 调用 LLM 结合知识图谱 + 回答要求生成最终回答
+    ↓
+返回给用户：详细的、基于知识图谱的、适配当前专注度的回答
+
+### 验证方法
+1重启服务端
+cd ~/symbiotic-agent && .venv/bin/python main.py --disable-vision
+
+2通过客户端发送测试命令：
+/deep_ask 什么是栈？
+
+3预期结果：
+回答基于知识图谱而非 LLM 自身知识
+回答详细程度根据当前专注度自动调整（专注时详细，分心时简洁）
+如果晶体中无“栈”的知识，回复“这个知识我还没学到”
+核没有输出任何人类语言标签（如“用户很专注”），全程数值交流
+
+4对比测试：
+在高专注时（快速打字、少切换窗口）问同一个问题 → 应得到详细回答
+在低专注时（频繁切换窗口）问同一个问题 → 应得到简洁回答
+
+### 注意事项
+不要修改核（nucleus.py）和晶体生长引擎（dragonball_forest_async.py）本身
+保留原有的 /ask 命令作为直接 LLM 对话备用
+所有改动尽量保持向后兼容
+如遇到不存在的函数或字段，请根据实际项目结构调整并告知修改内容
+如果晶体查询模块的路径有变化，请相应调整 sys.path 和 import
+请按照上述要求逐步修改，并确认完成后能够运行。

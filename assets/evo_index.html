@@ -1,0 +1,1005 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<!--
+  龙神 - 可进化桌面客户端
+  ==========================================
+  进化特性:
+    1. 界面自适应 - 跟踪元素使用频率，常用按钮自动放大
+    2. 语音参数自学 - 根据满意度调整语速/音高
+    3. N-gram 指令预测 - 学习操作序列，预填预测指令
+    4. 呼吸同步 - 根据服务端活跃度调整 UI 刷新率
+    5. 进化周报 - 启动时可选展示本周变化
+
+  所有进化数据存储在 localStorage，进程重启不丢失。
+  重置进化: 在控制台执行 localStorage.clear() 或通过设置面板。
+-->
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>龙神 - 可进化客户端</title>
+<style>
+/* ══════════════════════════════════════════════════════════════
+   CSS 变量 — 暗/亮主题
+   ══════════════════════════════════════════════════════════════ */
+:root {
+  --bg: #1a1b2e;
+  --bg-panel: #232440;
+  --bg-input: #2a2b4a;
+  --text: #ffffff;
+  --text-dim: #b0b0cc;
+  --accent: #6c7aff;
+  --accent-glow: rgba(108,122,255,0.35);
+  --danger: #ff6b6b;
+  --success: #51cf66;
+  --radius: 14px;
+  --font: 'Segoe UI', system-ui, sans-serif;
+  --transition: 0.3s cubic-bezier(0.4,0,0.2,1);
+  --title-height: 38px;
+}
+.theme-light {
+  --bg: #f0f2f5;
+  --bg-panel: #ffffff;
+  --bg-input: #eef0f4;
+  --text: #000000;
+  --text-dim: #555;
+  --accent: #5b6cf0;
+  --accent-glow: rgba(91,108,240,0.2);
+}
+.theme-light #titlebar,
+.theme-light #input-area,
+.theme-light #prediction-bar,
+.theme-light #toolbar { border-color: rgba(0,0,0,0.08); }
+.theme-light #text-input { border-color: rgba(0,0,0,0.15); }
+.theme-light .toolbar-sep { background: rgba(0,0,0,0.12); }
+.theme-light #settings-panel { border-color: rgba(0,0,0,0.12); }
+.theme-light #llm-toggle { border-color: rgba(0,0,0,0.15); }
+.theme-light #titlebar button:hover { background: rgba(0,0,0,0.06); }
+
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: background var(--transition), color var(--transition);
+}
+
+/* ── 自定义标题栏（可拖拽）── */
+#titlebar {
+  height: var(--title-height);
+  background: var(--bg-panel);
+  display: flex; align-items: center; padding: 0 10px;
+  cursor: grab;
+  flex-shrink: 0;
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+  user-select: none;
+}
+#titlebar:active { cursor: grabbing; }
+#titlebar .title { font-size:13px; font-weight:600; color:var(--text); margin-left:6px; flex:1; }
+#titlebar button {
+  -webkit-app-region: no-drag;
+  background: none; border: none; color: var(--text-dim);
+  width: 28px; height: 28px; border-radius: 6px; cursor: pointer;
+  font-size: 14px; transition: var(--transition);
+}
+#titlebar button:hover { background: rgba(255,255,255,0.1); color: var(--text); }
+#btn-quit:hover { background: var(--danger) !important; color: #fff !important; }
+
+/* ── 消息区 ── */
+#messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  scroll-behavior: smooth;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#messages::-webkit-scrollbar { width:4px; }
+#messages::-webkit-scrollbar-thumb { background:var(--accent); border-radius:2px; }
+.msg {
+  margin-bottom: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  max-width: 90%;
+  font-size: 13px;
+  line-height: 1.5;
+  animation: fadeIn 0.3s ease;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+@keyframes fadeIn { from{opacity:0;transform:translateY(6px);} to{opacity:1;transform:translateY(0);} }
+.msg-user { background:var(--accent); color:#fff; margin-left:auto; width:fit-content; max-width:85%; }
+.msg-agent { background:var(--bg-panel); color:var(--text); }
+.msg-notify { background:rgba(124,140,248,0.15); border-left:3px solid var(--accent); font-size:12px; }
+
+/* ── 预测提示条 ── */
+#prediction-bar {
+  display: none;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: var(--text-dim);
+  background: var(--bg-panel);
+  border-top: 1px solid rgba(255,255,255,0.1);
+  flex-shrink: 0;
+}
+#prediction-bar .key { color:var(--accent); font-weight:600; }
+#prediction-bar.show { display: block; }
+
+/* ── 输入区 ── */
+#input-area {
+  position: relative;
+  display: flex; align-items: flex-end;
+  padding: 8px 10px; gap: 8px;
+  background: var(--bg-panel);
+  border-top: 1px solid rgba(255,255,255,0.1);
+  flex-shrink: 0;
+}
+
+/* 拖拽手柄 */
+#input-resize-handle {
+  position: absolute; top: -3px; left: 0; right: 0;
+  height: 6px; cursor: ns-resize; z-index: 10;
+}
+#input-resize-handle:hover { background: var(--accent-glow); }
+
+#input-wrapper {
+  flex: 1; position: relative;
+  display: flex; align-items: stretch;
+}
+
+#text-input {
+  width: 100%;
+  min-height: 80px;
+  padding: 12px 50px 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+  transition: border-color var(--transition), box-shadow var(--transition);
+  font-family: var(--font);
+  resize: none;
+  overflow-y: auto;
+  line-height: 1.5;
+}
+#text-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+#text-input::-webkit-scrollbar { width:3px; }
+#text-input::-webkit-scrollbar-thumb { background:var(--accent); border-radius:2px; }
+
+/* 发送按钮 — 输入框内右下角 */
+#btn-send {
+  position: absolute; right: 8px; bottom: 8px;
+  width: 36px; height: 36px; border-radius: 50%;
+  border: none; background: var(--accent); color: #fff;
+  font-size: 15px; cursor: pointer;
+  transition: var(--transition);
+  display: flex; align-items: center; justify-content: center;
+  transform: rotate(45deg);
+}
+#btn-send:hover { transform: rotate(45deg) scale(1.1); background: var(--accent); }
+#btn-send span { display: inline-block; transform: rotate(-45deg); }
+
+/* ── LLM 后端切换按钮 ── */
+#llm-toggle {
+  width: 36px; height: 36px; border-radius: 50%;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: var(--bg-input);
+  font-size: 18px; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  transition: var(--transition);
+  flex-shrink: 0;
+  user-select: none;
+}
+#llm-toggle:hover { border-color: var(--accent); transform: scale(1.08); }
+#llm-toggle.online { border-color: var(--success); box-shadow: 0 0 6px rgba(124,248,160,0.3); }
+
+/* ── 底部工具栏（快捷按钮 + 功能按钮，一行，左对齐，纯图标）── */
+#toolbar {
+  display: flex; gap: 4px; padding: 4px 10px 8px;
+  background: var(--bg-panel); flex-shrink: 0;
+  align-items: center;
+  border-top: 1px solid rgba(255,255,255,0.08);
+}
+.tbtn {
+  width: 32px; height: 32px; border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 15px; cursor: pointer;
+  transition: all var(--transition);
+  display: flex; align-items: center; justify-content: center;
+}
+.tbtn:hover { color: var(--accent); background: var(--bg-input); }
+.tbtn.active { color: var(--accent); }
+.toolbar-sep {
+  width: 1px; height: 20px;
+  background: rgba(255,255,255,0.08);
+  margin: 0 4px;
+  flex-shrink: 0;
+}
+
+/* ── 设置面板 ── */
+#settings-panel {
+  display: none;
+  position: absolute; top: var(--title-height); right: 0;
+  width: 280px; max-height: 60%;
+  background: var(--bg-panel);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 0 0 0 12px;
+  padding: 14px; z-index: 100;
+  overflow-y: auto;
+  font-size: 12px;
+}
+#settings-panel.show { display: block; }
+#settings-panel label { display:block; margin:8px 0 4px; color:var(--text-dim); }
+#settings-panel input[type="range"] { width:100%; accent-color:var(--accent); }
+
+/* ── 安静模式覆盖（不再降低透明度，仅提示）── */
+body.quiet-mode #titlebar { opacity: 0.85; }
+body.quiet-mode #messages { opacity: 1; }
+body.quiet-mode #toolbar { opacity: 0.85; }
+</style>
+</head>
+<body>
+
+<!-- ═══════════════════════════════════════════════════════════
+     标题栏
+     ═══════════════════════════════════════════════════════════ -->
+<div id="titlebar">
+  <span style="font-size:16px">🐉</span>
+  <span class="title">龙神</span>
+  <button onclick="try{pywebview.api.js_minimize()}catch(e){}" title="最小化">─</button>
+  <button onclick="try{pywebview.api.js_hide()}catch(e){}" title="隐藏到托盘">▸</button>
+  <button onclick="toggleFullscreen()" title="全屏" id="btn-fullscreen">⛶</button>
+  <button id="btn-quit" onclick="try{pywebview.api.js_quit()}catch(e){}" title="退出">✕</button>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     消息区
+     ═══════════════════════════════════════════════════════════ -->
+<div id="messages">
+  <div class="msg msg-agent">🐉 龙神已就绪。试试发送 <b>/status</b> 或 <b>/help</b></div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     指令预测提示
+     ═══════════════════════════════════════════════════════════ -->
+<div id="prediction-bar">
+  💡 预测你要输入: <span class="key" id="prediction-text"></span> — 按 <b>Tab</b> 接受
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     输入框 + 发送
+     ═══════════════════════════════════════════════════════════ -->
+<div id="input-area">
+  <div id="input-resize-handle"></div>
+  
+  <div id="input-wrapper">
+    <textarea id="text-input" placeholder="输入指令或消息..." rows="3"></textarea>
+    <button id="btn-send" onclick="sendMessage()" title="发送"><span>➤</span></button>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     底部工具栏（快捷操作 + 功能按钮，一行左对齐纯图标）
+     ═══════════════════════════════════════════════════════════ -->
+<div id="toolbar">
+  <!-- 功能按钮 -->
+  <button class="tbtn" onclick="toggleSettings()" title="设置">⚙</button>
+  <button class="tbtn" id="tbtn-theme"  onclick="toggleTheme()"  title="暗/亮主题">🌙</button>
+  <button class="tbtn" id="llm-toggle" onclick="toggleLLMBackend()" title="当前使用本地LLM学习">💻</button>
+  <button class="tbtn" id="tbtn-learn" onclick="toggleLearning()" title="学习开关（关闭=停止后台学习）">🧠</button>
+  <button class="tbtn" id="tbtn-voice"  onclick="toggleVoice()"  title="语音输入">🎙️</button>
+  <button class="tbtn" id="tbtn-tts"    onclick="toggleTTS()"    title="语音朗读">🔊</button>
+  <button class="tbtn" id="tbtn-report" onclick="showEvoReport()" title="进化周报">📈</button>
+  <div class="toolbar-sep"></div>
+  <!-- 快捷操作（纯图标） -->
+  <button class="tbtn" data-cmd="/status"  onclick="quickSend('/status')"  title="状态">📊</button>
+  <button class="tbtn" data-cmd="/report"  onclick="quickSend('/report')"  title="周报">📝</button>
+  <button class="tbtn" data-cmd="/memory"  onclick="quickSend('/memory')"  title="记忆">🧠</button>
+  <button class="tbtn" data-cmd="/summon"  onclick="quickSend('/summon')"  title="召唤">🐉</button>
+  <button class="tbtn" data-cmd="/ask"     onclick="quickSend('/ask 今天有什么建议?')" title="提问">💬</button>
+  <button class="tbtn" onclick="fillDragonballAsk()" title="龙珠学习">🔮</button>
+  <button class="tbtn" onclick="runHealthCheck()" title="健康检查">🩺</button>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     设置面板
+     ═══════════════════════════════════════════════════════════ -->
+<div id="settings-panel">
+  <b>语音参数（已自学）</b>
+  <label>语速 <span id="v-rate">1.0</span>x</label>
+  <input type="range" id="s-rate" min="0.8" max="1.5" step="0.05" value="1.0">
+  <label>音高 <span id="v-pitch">1.0</span>x</label>
+  <input type="range" id="s-pitch" min="0.9" max="1.1" step="0.02" value="1.0">
+  <label>自动朗读阈值 <span id="v-auto">0.5</span></label>
+  <input type="range" id="s-auto" min="0.1" max="1.0" step="0.05" value="0.5">
+  <br>
+  <button onclick="resetEvolution()" style="margin-top:10px;padding:6px 12px;border-radius:6px;border:1px solid var(--danger);background:transparent;color:var(--danger);cursor:pointer;">
+    重置所有进化数据
+  </button>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     全部 JS（内嵌，无外部依赖）
+     ═══════════════════════════════════════════════════════════ -->
+<script>
+// ============================================================
+//  全局状态
+// ============================================================
+const WS_URL = 'ws://localhost:8767';
+const WS_TOKEN = 'symbiotic-agent-local';
+let ws = null;
+let voiceEnabled = false;
+let ttsEnabled = true;
+let darkTheme = true;
+let lastActivity = Date.now();
+let cachedStatus = null;
+let reconnectTimer = null;
+let breathingMode = 'normal';
+
+// ============================================================
+//  进化引擎 — 统一管理 localStorage 读写
+// ============================================================
+const Evo = {
+  load(key, def) {
+    try { return JSON.parse(localStorage.getItem(key)) || def; }
+    catch { return def; }
+  },
+  save(key, val) {
+    try { localStorage.setItem(key, JSON.stringify(val)); }
+    catch(e) { console.warn('localStorage 写入失败:', e); }
+  }
+};
+
+// ── 1. 界面自适应 ──────────────────────────────────────────
+const UI_EVO_KEY = 'ui_evolution';
+const uiEvo = Evo.load(UI_EVO_KEY, { usage:{}, quietHours:[] });
+
+function trackUsage(elementId) {
+  if (!uiEvo.usage[elementId]) {
+    uiEvo.usage[elementId] = { count:0, lastTime:0, hours:{} };
+  }
+  const u = uiEvo.usage[elementId];
+  u.count++;
+  u.lastTime = Date.now();
+  const hour = new Date().getHours();
+  u.hours[hour] = (u.hours[hour] || 0) + 1;
+  Evo.save(UI_EVO_KEY, uiEvo);
+}
+
+// 安静模式: 检测当前时段是否很少使用
+function checkQuietMode() {
+  const hour = new Date().getHours();
+  const u = uiEvo.usage;
+  let totalThisHour = 0;
+  Object.values(u).forEach(v => { totalThisHour += (v.hours[hour] || 0); });
+  if (totalThisHour === 0) {
+    document.body.classList.add('quiet-mode');
+  } else {
+    document.body.classList.remove('quiet-mode');
+  }
+}
+
+// ── 2. 语音参数自学 ────────────────────────────────────────
+const VOICE_KEY = 'voice_prefs';
+const voicePrefs = Evo.load(VOICE_KEY, {
+  played:0, completed:0, interrupted:0, replayed:0,
+  rate:1.0, pitch:1.0, autoThreshold:0.5
+});
+
+const synth = window.speechSynthesis;
+let currentUtterance = null;
+
+function getSatisfactionRate() {
+  const total = voicePrefs.completed + voicePrefs.interrupted;
+  return total > 0 ? voicePrefs.completed / total : 0.5;
+}
+
+function adjustVoiceParams() {
+  const sat = getSatisfactionRate();
+  voicePrefs.rate = +(0.8 + sat * 0.7).toFixed(2);
+  voicePrefs.pitch = +(0.9 + sat * 0.2).toFixed(2);
+  voicePrefs.autoThreshold = +(0.2 + (1 - sat) * 0.6).toFixed(2);
+  Evo.save(VOICE_KEY, voicePrefs);
+  updateSettingsUI();
+}
+
+function speak(text) {
+  if (!ttsEnabled) return;
+  synth.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'zh-CN';
+  u.rate = voicePrefs.rate;
+  u.pitch = voicePrefs.pitch;
+  voicePrefs.played++;
+  currentUtterance = u;
+
+  // 选择晓晓语音
+  const voices = synth.getVoices();
+  const xiaoxiao = voices.find(v => v.name.includes('Xiaoxiao') || v.name.includes('晓晓'));
+  if (xiaoxiao) u.voice = xiaoxiao;
+
+  u.onend = () => {
+    voicePrefs.completed++;
+    adjustVoiceParams();
+    currentUtterance = null;
+  };
+  u.onerror = () => {
+    if (currentUtterance) {
+      voicePrefs.interrupted++;
+      adjustVoiceParams();
+      currentUtterance = null;
+    }
+  };
+  synth.speak(u);
+}
+
+function stopSpeaking() {
+  if (synth.speaking) {
+    voicePrefs.interrupted++;
+    adjustVoiceParams();
+  }
+  synth.cancel();
+  currentUtterance = null;
+}
+
+// ── 3. N-gram 指令预测 ─────────────────────────────────────
+const PRED_KEY = 'prediction_model';
+const predModel = Evo.load(PRED_KEY, { ngrams:{}, timePatterns:{} });
+
+function recordAction(prev, next) {
+  if (!prev) return;
+  if (!predModel.ngrams[prev]) predModel.ngrams[prev] = {};
+  if (!predModel.ngrams[prev][next]) predModel.ngrams[prev][next] = 0;
+  predModel.ngrams[prev][next]++;
+  const hour = new Date().getHours();
+  const key = `${hour}`;
+  if (!predModel.timePatterns[key]) predModel.timePatterns[key] = {};
+  if (!predModel.timePatterns[key][next]) predModel.timePatterns[key][next] = 0;
+  predModel.timePatterns[key][next]++;
+  Evo.save(PRED_KEY, predModel);
+}
+
+function predictNext(prev) {
+  const options = predModel.ngrams[prev] || {};
+  const total = Object.values(options).reduce((a,b)=>a+b, 0);
+  if (total === 0) return null;
+  let best = null, bestProb = 0;
+  for (const [next, count] of Object.entries(options)) {
+    const prob = count / total;
+    if (prob >= 0.7 && prob > bestProb) { best = next; bestProb = prob; }
+  }
+  return best;
+}
+
+function showPrediction(prev) {
+  const next = predictNext(prev);
+  const bar = document.getElementById('prediction-bar');
+  const text = document.getElementById('prediction-text');
+  if (next) {
+    bar.classList.add('show');
+    text.textContent = next;
+    window._predictedCmd = next;
+  } else {
+    bar.classList.remove('show');
+    window._predictedCmd = null;
+  }
+}
+
+// ── 4. 呼吸同步 ────────────────────────────────────────────
+function updateBreathing() {
+  const idle = Date.now() - lastActivity;
+  if (idle > 30 * 60 * 1000) {
+    if (breathingMode !== 'shallow') {
+      breathingMode = 'shallow';
+      document.body.style.opacity = '1';
+      addMessage('agent', '💤 智能体进入浅呼吸模式...');
+    }
+  } else {
+    if (breathingMode === 'shallow') {
+      breathingMode = 'normal';
+      document.body.style.opacity = '1';
+      addMessage('agent', '🐉 智能体已唤醒');
+    }
+  }
+  setTimeout(updateBreathing, breathingMode === 'shallow' ? 10000 : 3000);
+}
+
+// ============================================================
+//  输入框拖拽调整高度
+// ============================================================
+function initInputResize() {
+  const handle = document.getElementById('input-resize-handle');
+  const textarea = document.getElementById('text-input');
+  let startY, startH;
+
+  handle.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    startY = e.clientY;
+    startH = textarea.offsetHeight;
+    document.addEventListener('mousemove', onDrag);
+    document.addEventListener('mouseup', onDragEnd);
+  });
+
+  function onDrag(e) {
+    const delta = startY - e.clientY;
+    const newH = Math.max(80, Math.min(280, startH + delta));
+    textarea.style.height = newH + 'px';
+  }
+
+  function onDragEnd() {
+    document.removeEventListener('mousemove', onDrag);
+    document.removeEventListener('mouseup', onDragEnd);
+  }
+}
+
+// ============================================================
+//  WebSocket
+// ============================================================
+function connectWS() {
+  if (ws && ws.readyState < 2) return;
+  try {
+    ws = new WebSocket(WS_URL);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ auth: WS_TOKEN }));
+      addMessage('notify', '🔗 已连接到智能体服务端');
+      if (reconnectTimer) { clearInterval(reconnectTimer); reconnectTimer = null; }
+      ws.send(JSON.stringify({ action: 'get_llm_backend_state' }));
+      ws.send(JSON.stringify({ action: 'get_learning_state' }));
+    };
+    ws.onmessage = (e) => {
+      lastActivity = Date.now();
+      try {
+        const data = JSON.parse(e.data);
+        handleServerMessage(data);
+      } catch (err) { console.warn('WS 消息解析失败:', err); }
+    };
+    ws.onclose = () => {
+      if (!reconnectTimer) {
+        reconnectTimer = setInterval(connectWS, 5000);
+      }
+    };
+    ws.onerror = () => {};
+  } catch(e) { console.warn('WS 连接失败'); }
+}
+
+function handleServerMessage(data) {
+  if (data.type === 'reply') {
+    addMessage('agent', data.data || data.message || JSON.stringify(data));
+    if (ttsEnabled && getSatisfactionRate() > voicePrefs.autoThreshold) {
+      speak(data.data || data.message || '');
+    }
+    if (data.action === 'status' || data.data?.includes('节点')) {
+      updateCachedStatus(data);
+    }
+  } else if (data.type === 'dragonball_answer') {
+    addMessage('agent', data.data || JSON.stringify(data));
+  } else if (data.type === 'llm_backend_state') {
+    updateLLMToggle(data.online);
+  } else if (data.type === 'learning_state') {
+    updateLearningToggle(data.enabled);
+    if (data.data) addMessage('notify', data.data);
+  } else if (data.type === 'health_result') {
+    const msg = formatHealthResult(data.data || {});
+    addMessage('agent', msg);
+  } else if (data.type === 'notification') {
+    addMessage('notify', '🐉 ' + data.message);
+    lastActivity = Date.now();
+    if (breathingMode === 'shallow') {
+      breathingMode = 'awake';
+      document.body.style.opacity = '1';
+      setTimeout(() => { breathingMode = 'normal'; }, 5000);
+    }
+    if (ttsEnabled) speak(data.message);
+  }
+}
+
+function updateCachedStatus(data) {
+  cachedStatus = {
+    data: data.data || data.message || '',
+    nodes: extractNodeCount(data),
+    time: Date.now()
+  };
+}
+
+function extractNodeCount(data) {
+  const match = (data.data || data.message || '').match(/节点[=:：]\s*(\d+)/);
+  return match ? parseInt(match[1]) : -1;
+}
+
+// ============================================================
+//  消息发送
+// ============================================================
+let lastCmd = '';
+
+function sendMessage() {
+  const input = document.getElementById('text-input');
+  const text = input.value.trim();
+  if (!text) return;
+
+  const cmd = text.startsWith('/') ? text.split(' ')[0] : '/dragonball_ask';
+  if (cmd.startsWith('/')) {
+    recordAction(lastCmd, cmd);
+    lastCmd = cmd;
+  }
+
+  addMessage('user', text);
+  trackUsage(cmd);
+
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ action: cmd.replace('/',''), text: text }));
+  } else {
+    addMessage('notify', '⚠ 未连接到服务端');
+  }
+
+  input.value = '';
+  input.style.height = '80px';
+  showPrediction(cmd);
+}
+
+function quickSend(cmd) {
+  document.getElementById('text-input').value = cmd;
+  trackUsage(cmd.split(' ')[0]);
+  sendMessage();
+}
+
+function toggleLLMBackend() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ action: 'toggle_llm_backend' }));
+  } else {
+    addMessage('notify', '⚠ 未连接到服务端');
+  }
+}
+
+function toggleLearning() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ action: 'toggle_learning' }));
+  } else {
+    addMessage('notify', '⚠ 未连接到服务端');
+  }
+}
+
+function updateLearningToggle(enabled) {
+  const el = document.getElementById('tbtn-learn');
+  if (!el) return;
+  if (enabled) {
+    el.textContent = '🧠';
+    el.classList.add('active');
+    el.title = '学习开关（已开启，点击关闭）';
+  } else {
+    el.textContent = '💤';
+    el.classList.remove('active');
+    el.title = '学习开关（已关闭，点击开启）';
+  }
+}
+
+function updateLLMToggle(online) {
+  const el = document.getElementById('llm-toggle');
+  if (!el) return;
+  if (online) {
+    el.textContent = '🌐';
+    el.title = '当前使用线上LLM学习（点击切换）';
+    el.classList.add('online');
+  } else {
+    el.textContent = '💻';
+    el.title = '当前使用本地LLM学习（点击切换）';
+    el.classList.remove('online');
+  }
+}
+
+// ============================================================
+//  消息渲染
+// ============================================================
+function addMessage(type, text) {
+  const div = document.createElement('div');
+  div.className = 'msg msg-' + type;
+  div.innerHTML = (text || '').replace(/\n/g, '<br>');
+  const container = document.getElementById('messages');
+  container.appendChild(div);
+  container.scrollTop = container.scrollHeight;
+}
+
+// ============================================================
+//  语音输入 — 懒加载，首次点击才请求权限
+// ============================================================
+let recognition = null;
+let micStream = null;
+let micPermissionGranted = false;
+
+async function checkMicPermission() {
+  try {
+    const result = await navigator.permissions.query({ name: 'microphone' });
+    if (result.state === 'granted') {
+      micPermissionGranted = true;
+      return true;
+    }
+    return false;
+  } catch(e) {
+    // permissions API 不可用，需要手动请求
+    return false;
+  }
+}
+
+async function initVoiceInput() {
+  if (micPermissionGranted && recognition) {
+    // 已有权限和识别器，直接切换
+    voiceEnabled = !voiceEnabled;
+    updateVoiceUI();
+    return;
+  }
+
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    micPermissionGranted = true;
+    console.log('[voice] 麦克风权限已获取');
+  } catch(e) {
+    console.warn('[voice] 麦克风权限被拒绝', e);
+    addMessage('notify', '⚠ 麦克风权限被拒绝，请在浏览器/系统设置中允许');
+    return;
+  }
+
+  if (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window)) {
+    console.warn('浏览器不支持语音识别');
+    return;
+  }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  recognition = new SR();
+  recognition.lang = 'zh-CN';
+  recognition.continuous = false;
+  recognition.interimResults = false;
+  recognition.onresult = (e) => {
+    const text = e.results[0][0].transcript;
+    document.getElementById('text-input').value = text;
+  };
+  recognition.onerror = (e) => {
+    if (e.error !== 'no-speech' && e.error !== 'aborted') {
+      console.warn('[voice] 识别错误:', e.error);
+    }
+  };
+  recognition.onend = () => {
+    if (voiceEnabled && micPermissionGranted) {
+      try { recognition.start(); } catch(_) {}
+    }
+  };
+
+  voiceEnabled = true;
+  updateVoiceUI();
+  try { recognition.start(); } catch(_) {}
+  console.log('[voice] 语音识别已启动');
+}
+
+function updateVoiceUI() {
+  const btn = document.getElementById('tbtn-voice');
+  btn.classList.toggle('active', voiceEnabled);
+  btn.title = voiceEnabled ? '关闭语音' : '语音输入';
+}
+
+function toggleVoice() {
+  if (!micPermissionGranted || !recognition) {
+    initVoiceInput();
+    return;
+  }
+  voiceEnabled = !voiceEnabled;
+  updateVoiceUI();
+  if (voiceEnabled) {
+    try { recognition.start(); } catch(e) {}
+  } else {
+    try { recognition.abort(); } catch(e) {}
+  }
+}
+
+// ============================================================
+//  工具栏
+// ============================================================
+function toggleTTS() {
+  ttsEnabled = !ttsEnabled;
+  document.getElementById('tbtn-tts').classList.toggle('active', ttsEnabled);
+  if (!ttsEnabled) stopSpeaking();
+}
+
+function toggleTheme() {
+  darkTheme = !darkTheme;
+  document.body.classList.toggle('theme-light', !darkTheme);
+  document.getElementById('tbtn-theme').textContent = darkTheme ? '🌙' : '☀️';
+  localStorage.setItem('theme', darkTheme ? 'dark' : 'light');
+}
+
+function toggleFullscreen() {
+  try {
+    pywebview.api.js_toggle_fullscreen();
+  } catch(e) {
+    // 浏览器环境 fallback
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen();
+    } else {
+      document.exitFullscreen();
+    }
+  }
+}
+
+function toggleSettings() {
+  document.getElementById('settings-panel').classList.toggle('show');
+}
+
+function fillDragonballAsk() {
+  const input = document.getElementById('text-input');
+  input.value = '/dragonball_ask ';
+  input.focus();
+}
+
+// ── 健康检查 ──
+function runHealthCheck() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    addMessage('system', '⚠️ 未连接到服务器');
+    return;
+  }
+  addMessage('system', '🔍 正在执行健康检查...');
+  ws.send(JSON.stringify({action: 'health_check'}));
+}
+
+function formatHealthResult(data) {
+  const lines = ['🩺 健康检查报告\n'];
+  const icon = ok => ok ? '✅' : '❌';
+  
+  // 服务状态
+  lines.push(`Ollama: ${icon(data.ollama?.status)} ${data.ollama?.detail || '未知'}`);
+  lines.push(`主智能体: ${icon(data.main_agent?.status)} ${data.main_agent?.detail || '未知'}`);
+  lines.push(`龙珠DB: ${icon(data.dragonball_api?.status)} ${data.dragonball_api?.detail || '未知'}`);
+  lines.push(`龙珠模块: ${icon(data.dragonball_module?.status)} ${data.dragonball_module?.detail || '未知'}`);
+  lines.push(`GPU: ${icon(data.gpu?.status)} ${data.gpu?.detail || '未知'}`);
+  
+  // 文件检查
+  if (data.files?.length) {
+    lines.push('\n📁 关键文件:');
+    data.files.forEach(f => {
+      lines.push(`  ${icon(f.exists)} ${f.name} ${f.exists ? `(${f.size_kb}KB)` : ''}`);
+    });
+  }
+  
+  // 进程检查
+  if (data.processes?.length) {
+    lines.push('\n⚙️ 进程:');
+    data.processes.forEach(p => {
+      lines.push(`  ${icon(p.running)} ${p.name} ${p.pid ? `(PID: ${p.pid})` : ''}`);
+    });
+  }
+  
+  // 总结
+  lines.push(`\n${data.overall_ok ? '✅ 整体正常' : '❌ 存在问题，请检查以上 ❌ 项'}`);
+  return lines.join('\n');
+}
+
+function updateSettingsUI() {
+  document.getElementById('s-rate').value = voicePrefs.rate;
+  document.getElementById('s-pitch').value = voicePrefs.pitch;
+  document.getElementById('s-auto').value = voicePrefs.autoThreshold;
+  document.getElementById('v-rate').textContent = voicePrefs.rate;
+  document.getElementById('v-pitch').textContent = voicePrefs.pitch;
+  document.getElementById('v-auto').textContent = voicePrefs.autoThreshold;
+}
+
+// 设置面板滑块同步
+['s-rate','s-pitch','s-auto'].forEach(id => {
+  document.getElementById(id).addEventListener('input', function() {
+    if (id === 's-rate') voicePrefs.rate = parseFloat(this.value);
+    if (id === 's-pitch') voicePrefs.pitch = parseFloat(this.value);
+    if (id === 's-auto') voicePrefs.autoThreshold = parseFloat(this.value);
+    Evo.save(VOICE_KEY, voicePrefs);
+    updateSettingsUI();
+  });
+});
+
+// ============================================================
+//  进化周报
+// ============================================================
+function showEvoReport() {
+  const lines = ['📈 进化周报', '────────────────'];
+  const u = uiEvo.usage;
+  const top = Object.entries(u).sort((a,b) => b[1].count - a[1].count).slice(0, 3);
+  if (top.length) {
+    lines.push('🔥 最常用操作:');
+    top.forEach(([cmd, info]) => lines.push(`  ${cmd} (${info.count}次)`));
+  }
+  const sat = getSatisfactionRate();
+  lines.push(`🎙 语音满意率: ${(sat*100).toFixed(0)}%`);
+  lines.push(`📐 自调节语速: ${voicePrefs.rate}x`);
+  lines.push(`🫁 呼吸模式: ${breathingMode}`);
+  if (Object.keys(uiEvo.usage).length === 0) {
+    lines.push('💡 尚无足够数据，继续使用即可');
+  }
+  addMessage('agent', lines.join('\n'));
+  trackUsage('/evo_report');
+}
+
+// ============================================================
+//  重置进化数据
+// ============================================================
+function resetEvolution() {
+  if (!confirm('确定重置所有进化数据？这将清空使用统计和学习参数。')) return;
+  localStorage.clear();
+  location.reload();
+}
+
+// ============================================================
+//  键盘快捷键
+// ============================================================
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && window._predictedCmd) {
+    e.preventDefault();
+    document.getElementById('text-input').value = window._predictedCmd;
+    window._predictedCmd = null;
+    document.getElementById('prediction-bar').classList.remove('show');
+  }
+  if (e.key === 'Enter' && !e.shiftKey && document.activeElement === document.getElementById('text-input')) {
+    e.preventDefault();
+    sendMessage();
+  }
+  if (e.key === 'Escape') {
+    document.getElementById('settings-panel').classList.remove('show');
+  }
+});
+
+// ============================================================
+//  初始化
+// ============================================================
+async function init() {
+  // 恢复主题
+  if (localStorage.getItem('theme') === 'light') {
+    darkTheme = false;
+    document.body.classList.add('theme-light');
+    document.getElementById('tbtn-theme').textContent = '☀️';
+  }
+
+  // 检查麦克风权限（不弹窗）
+  await checkMicPermission();
+
+  // 应用 UI 进化
+  checkQuietMode();
+  updateSettingsUI();
+
+  // 连接
+  connectWS();
+
+  // 呼吸循环
+  setTimeout(updateBreathing, 10000);
+
+  // 每小时检查安静模式
+  setInterval(checkQuietMode, 3600000);
+
+  // 初始化输入框拖拽
+  initInputResize();
+
+  // JS 手动窗口拖拽（兼容 pywebview）
+  const tb = document.getElementById('titlebar');
+  let dragging = false, sx, sy;
+  tb.addEventListener('mousedown', e => {
+    if (e.target.tagName === 'BUTTON') return;
+    dragging = true; sx = e.screenX; sy = e.screenY;
+    try { pywebview.api.js_drag_start(sx, sy); } catch(ex) {}
+  });
+  document.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    try { pywebview.api.js_drag_move(e.screenX, e.screenY); } catch(ex) {}
+  });
+  document.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    try { pywebview.api.js_drag_end(); } catch(ex) {}
+  });
+
+  // 预加载语音列表（晓晓）
+  if (synth) synth.getVoices();
+  synth.onvoiceschanged = () => synth.getVoices();
+
+  console.log('🐉 可进化龙神客户端已就绪');
+}
+init();
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+# requirements-client.txt
+# 龙神 - 桌面客户端依赖
+# 安装: pip install -r requirements-client.txt
+
+pywebview>=4.4       # 桌面 WebView 窗口
+pystray>=0.19        # 系统托盘图标
+Pillow>=10.0         # 托盘图标生成（运行时自动创建）

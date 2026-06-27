@@ -1,0 +1,223 @@
+Hermes，请为龙神系统的知识晶体添加“诚实回答验证”和“假设置信度分级”机制。
+
+## 背景
+- 知识晶体查询模块：/home/octave/agent_data/crystal/crystal_query.py
+- 当前 answer() 函数已设计在无知识时回复“这个知识我还没学到”，但未验证是否稳定执行。
+- 晶体交叉授粉产生的跨领域关联（边）未标记置信度。
+
+## 需要修改的文件
+1. crystal_query.py — 强化诚实回答，增加置信度字段
+2. dragonball_store.py (或 edge 存储逻辑) — 为边增加 confidence 属性 /home/octave/agent_data/dragonball/dragonball_store.py
+
+## 具体修改
+
+### 1. crystal_query.py 修改
+
+在 answer() 函数中，检索后判断是否有相关节点：
+
+```python
+def answer(question: str, nucleus_context: dict = None) -> str:
+    query_vec = encode(question)
+    similar = index.search(query_vec, top_k=5)
+    
+    # 设置相似度阈值，低于此值视为未命中
+    SIMILARITY_THRESHOLD = 0.5
+    valid_results = [s for s in similar if s.score >= SIMILARITY_THRESHOLD]
+    
+    if not valid_results:
+        # 诚实回答：未找到
+        return "这个知识我还没学到，需要我现在去学习吗？"
+    
+    # 原有逻辑...
+	
+同时，在生成系统提示时，如果子图中存在跨领域边（关系类型为 ANALOGOUS_TO 或 CROSS_DOMAIN），需提取其置信度并告诉 LLM：
+# 在构建系统提示时
+for edge in subgraph_edges:
+    if edge.relation in ["ANALOGOUS_TO", "CROSS_DOMAIN"]:
+        confidence = edge.get("confidence", 0.5)
+        if confidence < 0.6:
+            hint = f"注意：此关联的置信度较低({confidence:.0%})，请谨慎引用。"
+            system_prompt += f"\n{hint}"
+			
+2. 假设置信度分级
+修改边的数据结构，为交叉授粉产生的边增加 confidence 字段（0-1）。在 dragonball_store.py 中创建边时：
+def add_edge(source, target, relation, weight=0.5, evidence="", is_cross_domain=False):
+    confidence = 0.5  # 默认中等置信度
+    if is_cross_domain:
+        # 根据证据长度、矛盾情况初步评分
+        confidence = min(0.8, 0.3 + len(evidence) * 0.1)
+    # 存入数据库时包含 confidence
+后续可扩展为动态调整：若某跨领域边被用户多次肯定，则提高置信度；若被标记矛盾，则降低。
+
+验证
+提问一个晶体绝对没学过的概念，必须回复“这个知识我还没学到，需要我现在去学习吗？”
+查看数据库 edges 表，确认跨领域边包含 confidence 字段。
+
+---
+
+## 优先级 2：外部文献检索 + 矛盾展示
+
+**目标**：让晶体在生成跨领域洞察时，自动比对 arXiv/维基百科，并主动展示知识图谱中的矛盾点。
+Hermes，请为龙神系统的知识晶体添加“外部文献检索”和“矛盾展示”机制。
+背景
+晶体在交叉授粉后会生成跨领域关联，但未验证是否已被人类发现。
+知识图谱中可能存在 CONTRADICTS 边，但查询回答时不会主动展示矛盾观点。
+
+需要修改的文件
+/home/octave/agent_data/crystal/crystal_query.py — 添加外部检索和矛盾展示
+可能需要新增一个轻量检索模块（如 crystal_search.py），用于调用 arXiv API 或 Wikipedia API。
+
+具体修改
+1. 外部文献检索
+在 answer() 函数中，当子图包含低置信度跨领域边时，调用外部 API 检索：
+
+def check_existing_knowledge(concept_a, concept_b):
+    # 尝试用 Wikipedia API 或 arXiv 搜索两者共现
+    import requests
+    try:
+        resp = requests.get(
+            f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={concept_a}+{concept_b}&format=json",
+            timeout=5
+        )
+        if resp.status_code == 200 and resp.json()['query']['search']:
+            return True, "维基百科存在相关条目"
+    except:
+        pass
+    return False, "未找到外部证据"
+	
+如果已有外部文献，则在回答中注明“此关联已由人类文献提及”，并将边的 confidence 提升至 0.9。否则标记“此关联暂未发现外部支持”。
+
+2. 矛盾展示
+在构建系统提示时，主动扫描子图中是否存在 CONTRADICTS 边：
+conflicts = [e for e in subgraph_edges if e.relation == "CONTRADICTS"]
+if conflicts:
+    conflict_text = "同时存在以下争议观点：\n"
+    for ce in conflicts:
+        node_a = get_node(ce.source).title
+        node_b = get_node(ce.target).title
+        conflict_text += f"- {node_a} 与 {node_b} 存在矛盾 ({ce.evidence})\n"
+    system_prompt += f"\n{conflict_text}请客观呈现双方观点，不要偏袒任何一方。"
+	
+验证
+手动在图中添加一对矛盾节点和边，提问时回答必须展示争议。
+如连接外部网络，提问一个已知交叉学科概念（如“量子生物学”），检查是否提示已有文献支持。
+
+---
+
+## 优先级 3：多LLM交叉验证 + 用户反馈闭环
+**目标**：用多个 LLM 对同一概念分解，取共识，并根据用户反馈调整模型权重。
+Hermes，请为龙神系统的知识晶体添加“多LLM交叉验证”和“用户反馈闭环”。
+
+背景
+当前晶体分解概念只使用单一 LLM（本地 deepseek-r1:7b 或线上 MiMo）。
+需要引入多模型验证以减少单模型偏见，并让用户反馈能自动调整知识权重。
+需要修改的文件
+/home/octave/agent_data/crystal/crystal_query.py 或生长引擎中分解函数
+server.py — 添加用户反馈指令处理
+
+具体修改
+1. 多LLM交叉验证（用于概念分解）
+修改生长引擎或 crystal_feeder 中调用 LLM 分解概念的代码，改为调用多个 LLM 并合并结果。
+async def decompose_multi_llm(concept):
+    models = ["deepseek-r1:7b", "MiMo-7B-RL"]  # 本地+线上
+    all_subconcepts = []
+    for model in models:
+        result = await call_llm(model, f"将'{concept}'分解为3-5个子概念，返回JSON...")
+        all_subconcepts.append(result)
+    
+    # 共识计数
+    concept_votes = {}
+    for sublist in all_subconcepts:
+        for item in sublist:
+            title = item['title']
+            concept_votes[title] = concept_votes.get(title, 0) + 1
+    
+    # 只保留至少2个模型认可的子概念
+    consensus = [title for title, votes in concept_votes.items() if votes >= 2]
+    # 仅有一个模型提出的子概念标记为“待验证”
+    return consensus, concept_votes
+	
+同时将模型名称记录在节点的 created_by 字段中。
+
+2. 用户反馈闭环
+在 server.py 中添加新命令 /feedback，格式：/feedback 节点ID 有用/有误
+if cmd == "/feedback":
+    parts = " ".join(args).split()
+    if len(parts) >= 2:
+        node_id = parts[0]
+        action = parts[1]  # useful / wrong
+        from crystal_store import update_confidence
+        if action == "useful":
+            update_confidence(node_id, delta=+0.1)
+            response = f"已提升节点 {node_id} 的置信度。"
+        else:
+            update_confidence(node_id, delta=-0.2)
+            response = f"已降低节点 {node_id} 的置信度。"
+        await ws.send(json.dumps({"type": "response", "data": response}))
+		
+同时在 crystal_store 中实现 update_confidence。
+
+验证
+手动触发一次分解，检查数据库中新生成的节点是否带有 model_votes 字段。
+使用 /feedback 命令后检查节点 confidence 变化。
+
+---
+
+## 优先级 4：使用模式监控 + 难度分级输出
+**目标**：防止用户过度依赖，根据用户当前状态调整回答策略，并适时提醒。
+Hermes，请为龙神系统增加“使用模式监控”和“难度分级输出”机制。
+
+背景
+核目前已在后台运行，可以获取用户专注度等状态。
+需要将核的状态用于调整晶体回答的详细程度和提醒策略，防止用户盲目信任。
+需要修改的文件
+crystal_query.py — 根据难度分级调整回答
+server.py — 实现使用模式监控，触发提醒
+
+具体修改
+1. 难度分级输出（已在之前核-晶体协作中部分设计，完善它）
+在 crystal_query.answer() 中，根据 nucleus_context 的 focus_score 和用户设置的专业水平（可在客户端设置）来调整回答。
+
+# 用户专业水平可从上下文或配置读取，默认为"一般"
+user_level = context.get("expertise_level", "一般")
+if user_level == "新手":
+    detail = "请用通俗易懂的语言，避免专业术语，给出简要解释。"
+elif user_level == "专家":
+    detail = "请提供深度分析，可包含公式或代码。"
+else:
+    detail = "给出标准解释，保持适中。"
+
+# 合并专注度因素
+if focus_score < 0.4:
+    detail += "由于用户当前专注度较低，请极度简洁。"
+system_prompt += f"\n{detail}"
+
+2. 使用模式监控
+在 server.py 中增加一个全局计数器，记录用户在一段时间内的提问次数。
+
+question_tracker = {}  # {user_id: [timestamps]}
+
+async def check_overuse(user_id):
+    now = time.time()
+    if user_id not in question_tracker:
+        question_tracker[user_id] = []
+    timestamps = question_tracker[user_id]
+    # 清理10分钟前的记录
+    timestamps = [t for t in timestamps if now - t < 600]
+    timestamps.append(now)
+    question_tracker[user_id] = timestamps
+    if len(timestamps) >= 10:  # 10分钟内超过10个问题
+        return True
+    return False
+
+# 在 /deep_ask 处理完成后
+if await check_overuse(user_id):
+    warning = "提醒：你已在短时间内提出了多个问题，请适当休息并验证之前的回答。"
+    await ws.send(json.dumps({"type": "response", "data": warning}))
+	
+3. 随机质疑提醒
+在 answer() 返回前，有 10% 概率附加一句：“我的回答基于当前知识图谱，可能存在局限，建议交叉验证。”
+
+验证
+模拟连续快速提问，检查是否触发提醒。
+修改用户专业水平参数，检查回答详细程度变化。

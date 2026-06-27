@@ -1,0 +1,295 @@
+Hermes，我准备为龙神系统增加基于客户端的隐私对话记忆功能。请先帮我完成环境准备工作，不做任何代码修改。
+
+## 背景
+- 客户端是运行在 Windows 上的 Python 应用 `client_evolution.py`，通过 `pywebview` 加载 `assets/evo_index.html`
+- 需要在客户端侧（Python或前端JS）将对话历史编码为向量，以便隐私优先地注入到服务端
+
+## 任务
+1. 检查 Python 环境中是否已安装 `sentence-transformers` 库，如果没有，请在客户端虚拟环境中安装：
+   ```bash
+   pip install sentence-transformers
+   
+2.测试能否加载轻量级嵌入模型 BAAI/bge-small-zh（中文优化版）：
+	from sentence_transformers import SentenceTransformer
+	model = SentenceTransformer('BAAI/bge-small-zh')
+	vec = model.encode("测试文本")
+	print(f"向量维度: {len(vec)}")  # 应该输出 512
+	
+3.检查 evo_index.html 所在的客户端项目结构，确认：
+客户端脚本 client_evolution.py 的位置
+assets/evo_index.html 的位置
+是否已有 Python 端和 JS 端的通信桥接（pywebview 的 js_api）
+
+4.汇报检查结果，确认环境是否就绪。
+只做检查和安装，不修改任何代码。
+---
+
+## 第一步：客户端生成话题向量提示词
+环境就绪后，让 Hermes 修改客户端，实现滑动窗口话题向量。
+### 发给 Hermes 的提示词：
+
+Hermes，第零步环境准备已完成。现在请修改龙神客户端，增加“话题向量”生成功能。
+
+背景
+当前客户端发送消息时，只发送 {action: "dragonball_ask", text: "用户问题"}
+现在需要在每次发送消息时，额外携带一个“话题向量”，代表最近几轮对话的语义摘要
+向量在客户端本地生成，服务端不保存任何对话明文
+需要修改的文件
+客户端主脚本（如 client_evolution.py）
+前端页面 assets/evo_index.html
+
+具体修改
+1. client_evolution.py 修改
+在 Python 端初始化嵌入模型，并暴露一个 JS 可以调用的函数：
+
+from sentence_transformers import SentenceTransformer
+class MemoryEncoder:
+    def __init__(self):
+        self.model = SentenceTransformer('BAAI/bge-small-zh')
+        self.conversation_window = []  # 存储最近N轮对话
+    
+    def add_and_encode(self, user_msg, assistant_msg):
+        # 把本轮对话加入滑动窗口
+        self.conversation_window.append(f"用户: {user_msg}")
+        self.conversation_window.append(f"助手: {assistant_msg}")
+        # 只保留最近10轮（20条消息）
+        if len(self.conversation_window) > 20:
+            self.conversation_window = self.conversation_window[-20:]
+        # 编码为话题向量
+        conversation_text = "\n".join(self.conversation_window)
+        vector = self.model.encode(conversation_text)
+        return vector.tolist()
+
+# 在 pywebview 启动时，创建 encoder 实例，并通过 js_api 暴露给 JS
+encoder = MemoryEncoder()
+class Api:
+    def get_topic_vector(self):
+        return encoder.conversation_window  # JS 端自己编码（方案A）
+    
+    # 或者直接返回编码后的向量（方案B）
+    def encode_conversation(self, user_msg, assistant_msg):
+        return encoder.add_and_encode(user_msg, assistant_msg)
+2. evo_index.html 修改
+在发送消息函数中，添加话题向量的获取和携带逻辑：
+
+// 在 sendMessage 函数中，发送前获取话题向量
+async function sendMessage() {
+    // ... 原有逻辑 ...
+    
+    // 获取话题向量（通过 pywebview 的 bridge 调用 Python）
+    let topic_vector = [];
+    try {
+        topic_vector = await window.pywebview.api.encode_conversation(user_msg, "");
+    } catch(e) {
+        // 如果 bridge 不可用，发送空向量
+    }
+    
+    // 打包发送
+    const payload = {
+        action: "dragonball_ask",
+        text: text,
+        topic_vector: topic_vector  // 新增：话题向量
+    };
+    
+    ws.send(JSON.stringify(payload));
+    // ... 原有逻辑 ...
+}
+验证方法
+发送第一条消息“什么是栈？”，检查 WebSocket 发送内容是否包含 topic_vector 字段。
+发送第二条消息“它和队列有什么区别？”，龙神应能根据话题向量理解“它”指的是“栈”。
+话题向量应该是浮点数数组，维度 512。
+请汇报修改后的代码片段，确保向后兼容（服务端暂时忽略 topic_vector 不会报错）。
+
+---
+
+## 第二步：服务端接收向量提示词
+
+客户端向量生成完成后，让 Hermes 修改服务端来接收和利用这个向量。
+
+### 发给 Hermes 的提示词：
+Hermes，第一步已完成。现在请修改龙神服务端，接收客户端发来的“话题向量”并注入LLM上下文。
+
+需要修改的文件
+/home/octave/symbiotic-agent/server.py，在 dragonball_ask 处理逻辑中
+
+具体修改
+在 server.py 的 dragonball_ask 处理逻辑中：
+
+从客户端请求中提取 topic_vector 字段。
+
+如果不为空，将其转换为自然语言描述注入 LLM 的系统提示词。
+
+如果为空，不做任何改变，保持向后兼容。
+
+if action == "dragonball_ask":
+    # ... 原有逻辑提取 text ...
+    
+    # 新增：提取话题向量
+    topic_vector = data.get("topic_vector", [])
+    
+    # ... 原有逻辑获取 context 和核状态 ...
+    
+    # 把话题向量转换为自然语言上下文（简单方案：直接提示）
+    if topic_vector:
+        context["conversation_context"] = "用户正在继续之前的对话，请结合对话历史理解指代关系"
+    
+    # 调用龙珠查询时，context 中已包含对话上下文
+    result = await querier.answer(question, context=context)
+    # ... 原有返回逻辑 ...
+验证方法
+重启服务端。
+
+发送“什么是栈？”，再发送“它有什么应用？”。
+
+龙神应能根据“对话上下文”提示理解“它”指代“栈”，回答栈的应用场景。
+
+如果没有发送向量，回答不应受影响。
+
+请汇报修改后的代码片段，确保改动最小。
+
+---
+
+## 第三步：客户端持久化存储提示词
+
+让 Hermes 为客户端添加对话历史本地存储，实现跨会话记忆。
+
+### 发给 Hermes 的提示词：
+Hermes，第二步已完成。现在请修改客户端，让对话历史持久化存储在本地，实现永久记忆。
+
+需要修改的文件
+client_evolution.py（或单独的存储模块）
+
+assets/evo_index.html
+
+具体修改
+1. 客户端侧：增加对话历史的本地存储
+在 Python 端（client_evolution.py）中，使用简单的 JSON 文件存储对话历史：
+
+import json
+import os
+from pathlib import Path
+
+class ConversationStore:
+    def __init__(self, path="conversation_history.json"):
+        self.path = Path(path)
+        self.history = []
+        self.load()
+    
+    def load(self):
+        if self.path.exists():
+            with open(self.path, "r", encoding="utf-8") as f:
+                self.history = json.load(f)
+    
+    def save(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(self.history, f, ensure_ascii=False, indent=2)
+    
+    def add(self, user_msg, assistant_msg):
+        self.history.append({"user": user_msg, "assistant": assistant_msg})
+        # 只保留最近1000条（约500轮对话）
+        if len(self.history) > 1000:
+            self.history = self.history[-1000:]
+        self.save()
+    
+    def get_recent(self, n=10):
+        return self.history[-n:]
+
+# 在 Api 类中暴露给 JS
+store = ConversationStore()
+
+class Api:
+    def get_recent_history(self, n=10):
+        return store.get_recent(n)
+    
+    def save_conversation(self, user_msg, assistant_msg):
+        store.add(user_msg, assistant_msg)
+2. 前端：接收回答后保存本轮对话
+在 evo_index.html 中，收到服务端回答后，调用 Python 端保存：
+
+// 收到回答后
+ws.onmessage = function(event) {
+    const data = JSON.parse(event.data);
+    if (data.type === "dragonball_answer") {
+        // 显示回答...
+        
+        // 新增：保存本轮对话到本地
+        try {
+            window.pywebview.api.save_conversation(lastUserMessage, data.data);
+        } catch(e) {}
+    }
+};
+
+// 启动时加载历史对话
+async function loadHistory() {
+    try {
+        const history = await window.pywebview.api.get_recent_history(10);
+        // 可选：在界面上显示最近的对话历史
+    } catch(e) {}
+}
+验证方法
+发送几条消息，然后完全关闭客户端。
+
+重新打开客户端，检查 conversation_history.json 是否保存了历史对话。
+
+话题向量应能基于加载的历史对话生成，实现跨会话记忆。
+
+请汇报修改后的代码片段，并确认 conversation_history.json 文件路径正确。
+
+---
+
+## 第四步：用户记忆向量提示词（最后做）
+
+这一步从长期对话中提取用户画像，生成稳定的“用户记忆向量”。
+
+### 发给 Hermes 的提示词：
+Hermes，前三步已完成。现在请为龙神客户端增加“用户记忆向量”功能。
+
+背景
+客户端已实现对话历史的本地持久化存储（conversation_history.json）
+
+已实现“话题向量”（短期滑动窗口）
+
+现在需要从所有历史对话中提取用户的关键信息（偏好、身份、重要事实），生成一个相对稳定的“用户记忆向量”
+
+需要修改的文件
+client_evolution.py
+
+具体修改
+在 Python 端增加用户记忆管理模块：
+
+from sentence_transformers import SentenceTransformer
+
+class UserMemoryManager:
+    def __init__(self, store, model):
+        self.store = store  # 已有的 ConversationStore 实例
+        self.model = model  # 嵌入模型
+        self.memory_items = []  # [{text: "用户偏好Python", vector: [...]}]
+    
+    def extract_and_update(self):
+        # 从所有历史对话中提取关键用户信息
+        # 为了保持轻量，可以定期（如每100轮对话）触发一次LLM提取
+        # 初期可用关键词匹配等简单规则
+        pass
+    
+    def get_user_vector(self):
+        # 返回所有记忆项向量的平均值，代表用户画像
+        if not self.memory_items:
+            return []
+        vectors = [item["vector"] for item in self.memory_items]
+        avg_vector = [sum(col) / len(col) for col in zip(*vectors)]
+        return avg_vector
+并在发送消息时，将 user_vector 一并打包：
+
+javascript
+const payload = {
+    action: "dragonball_ask",
+    text: text,
+    topic_vector: topic_vector,   // 短期话题
+    user_vector: user_vector      // 长期画像
+};
+验证方法
+使用一段时间后，检查 user_vector 是否在每次请求中被携带。
+
+如果尚无提取逻辑，先发送空向量，不报错即可。
+
+请汇报修改后的代码片段，确保不破坏现有功能。
